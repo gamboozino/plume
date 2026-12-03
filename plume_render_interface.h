@@ -100,6 +100,9 @@ namespace plume {
         // It doesn't wait: the swapchain's calls are serialized (Vulkan
         // synchronizes them externally), so a wait would hold up presents.
         virtual uint64_t getPresentId() const { return 0; }
+        // Whether this swapchain's presents can be waited for (the device's
+        // presentWait, unless the surface refused it: Vulkan's present_wait2)
+        virtual bool canWaitForPresent() const { return true; }
         virtual int pollPresent(uint64_t presentId) { return -1; }
         // VK_EXT_present_timing, asked for from the next resize: wait and
         // pollPresent then go by when frames reached the screen as the

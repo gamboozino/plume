@@ -251,6 +251,13 @@ namespace plume {
         std::atomic<uint64_t> currentPresentId = 0;
         std::atomic<uint64_t> firstPresentId = 1;  // this VkSwapchainKHR's first present
         std::recursive_mutex vkMutex;  // the VkSwapchainKHR's calls, from any thread
+        // (made with VK_KHR_present_wait2's flags: its IDs and waits are used)
+        std::atomic<bool> wait2Active{false};
+        std::atomic<bool> swapchainMade{false};  // (a VkSwapchainKHR made at least once)
+        bool canWait() const;
+        bool canWaitForPresent() const override;
+        bool surfaceHasWait2(bool log) const;
+        VkResult waitForPresent(uint64_t presentId, uint64_t timeout);
         bool immediatePresentModeSupported = false;
         std::vector<VkPresentModeKHR> supportedPresentModes;
         uint32_t maxFrameLatency = 0;
@@ -465,6 +472,10 @@ namespace plume {
         PFN_vkGetSwapchainTimingPropertiesEXT getSwapchainTimingProperties = nullptr;
         PFN_vkGetSwapchainTimeDomainPropertiesEXT getSwapchainTimeDomainProperties = nullptr;
         PFN_vkGetPastPresentationTimingEXT getPastPresentationTiming = nullptr;
+        // VK_KHR_present_wait2 in place of VK_KHR_present_wait, for drivers with
+        // only the newer one (AMD's on Windows): capabilities.presentWait then
+        // means this one
+        PFN_vkWaitForPresent2KHR waitForPresent2 = nullptr;
         RenderDeviceDescription description;
         VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtPipelineProperties = {};
         VkPhysicalDeviceSampleLocationsPropertiesEXT sampleLocationProperties = {};

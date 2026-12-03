@@ -94,6 +94,7 @@ namespace plume {
         VK_KHR_PRESENT_WAIT_EXTENSION_NAME,
         VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME,
         VK_KHR_PRESENT_ID_2_EXTENSION_NAME,
+        VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME,
         VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,
         VK_EXT_PRESENT_TIMING_EXTENSION_NAME,
         VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME,
@@ -2463,7 +2464,13 @@ namespace plume {
             presentId2.swapchainCount = 1;
             presentId2.pPresentIds = &presentIdValue;
             presentInfo.pNext = &presentId2;
-        } else if (commandQueue->device->capabilities.presentWait) {
+        } else if (canWait() && wait2Active.load()) {
+            presentIdValue = ++currentPresentId;
+            presentId2.sType = VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR;
+            presentId2.swapchainCount = 1;
+            presentId2.pPresentIds = &presentIdValue;
+            presentInfo.pNext = &presentId2;
+        } else if (canWait()) {
             presentIdValue = ++currentPresentId;
             presentId.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR;
             presentId.pPresentIds = &presentIdValue;
@@ -2510,13 +2517,68 @@ namespace plume {
         return true;
     }
 
+    // Whether this VkSwapchainKHR's presents can be waited for: with
+    // VK_KHR_present_wait2, only one made with its flags (the surface allowed).
+    bool VulkanSwapChain::canWait() const {
+        const VulkanDevice *device = commandQueue->device;
+        return device->capabilities.presentWait && ((device->waitForPresent2 == nullptr) || wait2Active.load());
+    }
+
+    VkResult VulkanSwapChain::waitForPresent(uint64_t presentId, uint64_t timeout) {
+        VulkanDevice *device = commandQueue->device;
+        if (wait2Active.load()) {
+            VkPresentWait2InfoKHR info = {};
+            info.sType = VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR;
+            info.presentId = presentId;
+            info.timeout = timeout;
+            return device->waitForPresent2(device->vk, vk, &info);
+        }
+        return vkWaitForPresentKHR(device->vk, vk, presentId, timeout);
+    }
+
+    // The surface allows VK_KHR_present_wait2 (both present id 2 and wait 2).
+    bool VulkanSwapChain::surfaceHasWait2(bool log) const {
+        VkPhysicalDeviceSurfaceInfo2KHR surfaceInfo = {};
+        surfaceInfo.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR;
+        surfaceInfo.surface = surface;
+        VkSurfaceCapabilitiesPresentWait2KHR wait2Capabilities = {};
+        wait2Capabilities.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR;
+        VkSurfaceCapabilitiesPresentId2KHR id2Capabilities = {};
+        id2Capabilities.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR;
+        id2Capabilities.pNext = &wait2Capabilities;
+        VkSurfaceCapabilities2KHR capabilities2 = {};
+        capabilities2.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR;
+        capabilities2.pNext = &id2Capabilities;
+        VkResult got = vkGetPhysicalDeviceSurfaceCapabilities2KHR(commandQueue->device->physicalDevice, &surfaceInfo, &capabilities2);
+        const bool wait2 = (got == VK_SUCCESS) && id2Capabilities.presentId2Supported && wait2Capabilities.presentWait2Supported;
+        static bool logged = false;
+        if (log && (!logged || !wait2)) {
+            logged = true;
+            fprintf(stderr, "plume: present wait 2: surface %s (present id 2 %s, wait 2 %s)\n", wait2 ? "yes" : "no",
+                    id2Capabilities.presentId2Supported ? "yes" : "no", wait2Capabilities.presentWait2Supported ? "yes" : "no");
+        }
+        return wait2;
+    }
+
+    // (asked before the first VkSwapchainKHR is made too: then the surface says)
+    bool VulkanSwapChain::canWaitForPresent() const {
+        const VulkanDevice *device = commandQueue->device;
+        if (!device->capabilities.presentWait) {
+            return false;
+        }
+        if (device->waitForPresent2 == nullptr) {
+            return true;
+        }
+        return swapchainMade.load() ? wait2Active.load() : surfaceHasWait2(false);
+    }
+
     uint64_t VulkanSwapChain::getPresentId() const {
-        return commandQueue->device->capabilities.presentWait ? currentPresentId.load() : 0;
+        return canWait() ? currentPresentId.load() : 0;
     }
 
     int VulkanSwapChain::pollPresent(uint64_t presentId) {
         const std::scoped_lock lock(vkMutex);
-        if (!commandQueue->device->capabilities.presentWait || vk == VK_NULL_HANDLE || presentId < firstPresentId ||
+        if (!canWait() || vk == VK_NULL_HANDLE || presentId < firstPresentId ||
             presentId > currentPresentId.load()) {
             return -1;
         }
@@ -2524,7 +2586,7 @@ namespace plume {
             collectTimings();
             return timingShownId.load() >= presentId ? 1 : 0;
         }
-        VkResult res = vkWaitForPresentKHR(commandQueue->device->vk, vk, presentId, 0);
+        VkResult res = waitForPresent(presentId, 0);
         return res == VK_SUCCESS ? 1 : res == VK_TIMEOUT ? 0 : -1;
     }
 
@@ -2690,7 +2752,7 @@ namespace plume {
             {
                 const std::scoped_lock lock(vkMutex);
                 const uint64_t id = currentPresentId.load();
-                if (!commandQueue->device->capabilities.presentWait || (id < maxFrameLatency) ||
+                if (!canWait() || (id < maxFrameLatency) ||
                     (id - (maxFrameLatency - 1) < firstPresentId)) {
                     return;
                 }
@@ -2703,7 +2765,7 @@ namespace plume {
                     if (vk == VK_NULL_HANDLE || target < firstPresentId) {
                         return;
                     }
-                    if (vkWaitForPresentKHR(commandQueue->device->vk, vk, target, 0) != VK_TIMEOUT) {
+                    if (waitForPresent(target, 0) != VK_TIMEOUT) {
                         return;
                     }
                 }
@@ -2727,10 +2789,10 @@ namespace plume {
 #endif
         const std::scoped_lock lock(vkMutex);
         const uint64_t id = currentPresentId.load();
-        if (commandQueue->device->capabilities.presentWait && (id >= maxFrameLatency) &&
+        if (canWait() && (id >= maxFrameLatency) &&
             (id - (maxFrameLatency - 1) >= firstPresentId)) {
             constexpr uint64_t waitTimeout = 100000000;
-            vkWaitForPresentKHR(commandQueue->device->vk, vk, id - (maxFrameLatency - 1), waitTimeout);
+            waitForPresent(id - (maxFrameLatency - 1), waitTimeout);
         }
     }
 
@@ -2809,6 +2871,15 @@ namespace plume {
                 createInfo.flags |= VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT | VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
             }
         }
+        // VK_KHR_present_wait2: the surface asked whether it can (both
+        // VK_KHR_present_id2 and the wait), the swapchain then made with them.
+        // (wait2Active set once the swapchain is made: getPresentId reads it
+        // without the lock, and the old one's stays right until then)
+        bool wait2Flags = false;
+        if ((commandQueue->device->waitForPresent2 != nullptr) && surfaceHasWait2(true)) {
+            createInfo.flags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
+            wait2Flags = true;
+        }
 #   if defined(_WIN64)
         VkSurfaceFullScreenExclusiveInfoEXT exclusiveInfo = {};
         VkSurfaceFullScreenExclusiveWin32InfoEXT exclusiveWin32 = {};
@@ -2844,6 +2915,19 @@ namespace plume {
             res = vkCreateSwapchainKHR(commandQueue->device->vk, &createInfo, nullptr, &vk);
             createInfo.oldSwapchain = retired;
         }
+        if ((res != VK_SUCCESS) && wait2Flags) {
+            // (the surface said yes but the swapchain was refused: made
+            // without VK_KHR_present_wait2, so with no waits)
+            fprintf(stderr, "plume: present wait 2: swapchain refused (0x%X), made without it\n", res);
+            createInfo.flags &= ~(VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR);
+            wait2Flags = false;
+            const VkSwapchainKHR retired = createInfo.oldSwapchain;
+            createInfo.oldSwapchain = VK_NULL_HANDLE;
+            res = vkCreateSwapchainKHR(commandQueue->device->vk, &createInfo, nullptr, &vk);
+            createInfo.oldSwapchain = retired;
+        }
+        wait2Active = (res == VK_SUCCESS) && wait2Flags;
+        swapchainMade = swapchainMade.load() || (res == VK_SUCCESS);
 #   if defined(_WIN64)
         createInfo.pNext = nullptr;  // (exclusiveInfo is gone after this call)
         exclusiveHeld = false;
@@ -4507,7 +4591,11 @@ namespace plume {
 #   if defined(_WIN64)
         g_fullScreenExclusive = supportedOptionalExtensions.count(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME) != 0;
 #   endif
-        const bool presentWaitSupported = supportedOptionalExtensions.find(VK_KHR_PRESENT_ID_EXTENSION_NAME) != supportedOptionalExtensions.end() && supportedOptionalExtensions.find(VK_KHR_PRESENT_WAIT_EXTENSION_NAME) != supportedOptionalExtensions.end();
+        // PLUME_PRESENT_WAIT2=1 (a test): VK_KHR_present_wait taken as missing,
+        // so a driver with both runs VK_KHR_present_wait2's path.
+        const char *forceWait2Env = getenv("PLUME_PRESENT_WAIT2");
+        const bool forceWait2 = (forceWait2Env != nullptr) && (forceWait2Env[0] == '1');
+        const bool presentWaitSupported = !forceWait2 && supportedOptionalExtensions.find(VK_KHR_PRESENT_ID_EXTENSION_NAME) != supportedOptionalExtensions.end() && supportedOptionalExtensions.find(VK_KHR_PRESENT_WAIT_EXTENSION_NAME) != supportedOptionalExtensions.end();
         // VK_EXT_present_timing and what it depends on, or none of them.
         VkPhysicalDevicePresentId2FeaturesKHR presentId2Features = {};
         VkPhysicalDevicePresentTimingFeaturesEXT presentTimingFeatures = {};
@@ -4515,11 +4603,23 @@ namespace plume {
             supportedOptionalExtensions.count(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) &&
             supportedOptionalExtensions.count(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) &&
             supportedOptionalExtensions.count(VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
-        if (presentTimingSupported) {
+        // VK_KHR_present_wait2 only where VK_KHR_present_wait is missing (AMD's
+        // Windows driver): the drivers with both keep the older one's waits.
+        VkPhysicalDevicePresentWait2FeaturesKHR presentWait2Features = {};
+        const bool presentWait2Supported = !presentWaitSupported && g_surfaceCapabilities2 &&
+            supportedOptionalExtensions.count(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) &&
+            supportedOptionalExtensions.count(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
+        if (presentTimingSupported || presentWait2Supported) {
             presentId2Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR;
             presentId2Features.pNext = featuresChain;
             featuresChain = &presentId2Features;
-
+        }
+        if (presentWait2Supported) {
+            presentWait2Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR;
+            presentWait2Features.pNext = featuresChain;
+            featuresChain = &presentWait2Features;
+        }
+        if (presentTimingSupported) {
             presentTimingFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT;
             presentTimingFeatures.pNext = featuresChain;
             featuresChain = &presentTimingFeatures;
@@ -4626,16 +4726,26 @@ namespace plume {
 
         const bool presentTiming = presentWait && presentTimingSupported && presentId2Features.presentId2 &&
             presentTimingFeatures.presentTiming;
-        if (presentTiming) {
+        const bool presentWait2 = !presentWait && presentWait2Supported && presentId2Features.presentId2 &&
+            presentWait2Features.presentWait2;
+        if (presentTiming || presentWait2) {
             presentId2Features.pNext = createDeviceChain;
             createDeviceChain = &presentId2Features;
-
+        } else {
+            supportedOptionalExtensions.erase(VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
+        }
+        if (presentWait2) {
+            presentWait2Features.pNext = createDeviceChain;
+            createDeviceChain = &presentWait2Features;
+        } else {
+            supportedOptionalExtensions.erase(VK_KHR_PRESENT_WAIT_2_EXTENSION_NAME);
+        }
+        if (presentTiming) {
             presentTimingFeatures.presentAtAbsoluteTime = VK_FALSE;
             presentTimingFeatures.presentAtRelativeTime = VK_FALSE;
             presentTimingFeatures.pNext = createDeviceChain;
             createDeviceChain = &presentTimingFeatures;
         } else {
-            supportedOptionalExtensions.erase(VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
             supportedOptionalExtensions.erase(VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
             supportedOptionalExtensions.erase(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
         }
@@ -4829,7 +4939,13 @@ namespace plume {
         capabilities.descriptorIndexing = descriptorIndexing;
         capabilities.scalarBlockLayout = scalarBlockLayout;
         capabilities.bufferDeviceAddress = bufferDeviceAddress;
-        capabilities.presentWait = presentWait;
+        if (presentWait2) {
+            waitForPresent2 = (PFN_vkWaitForPresent2KHR)vkGetDeviceProcAddr(vk, "vkWaitForPresent2KHR");
+        }
+        capabilities.presentWait = presentWait || (waitForPresent2 != nullptr);
+        if (waitForPresent2 != nullptr) {
+            fprintf(stderr, "plume: present wait: VK_KHR_present_wait2 (no VK_KHR_present_wait)\n");
+        }
         if (presentTiming) {
             setPresentTimingQueueSize = (PFN_vkSetSwapchainPresentTimingQueueSizeEXT)vkGetDeviceProcAddr(vk, "vkSetSwapchainPresentTimingQueueSizeEXT");
             getSwapchainTimingProperties = (PFN_vkGetSwapchainTimingPropertiesEXT)vkGetDeviceProcAddr(vk, "vkGetSwapchainTimingPropertiesEXT");
