@@ -2479,11 +2479,14 @@ namespace plume {
         }
         
 #   if defined(_WIN64)
-        if (g_fullScreenExclusive && (exclusiveMode.load() == 1) && !exclusiveHeld && (++exclusiveRetry % 180 == 0)) {
+        // (only on a swapchain made for it: not one made before the mode
+        // changed, nor one made without it after refusals)
+        if (g_fullScreenExclusive && (createdExclusive == 1) && !exclusiveHeld && (++exclusiveRetry % 180 == 0)) {
             const std::scoped_lock lock(vkMutex);
             VkResult got = vkAcquireFullScreenExclusiveModeEXT(commandQueue->device->vk, vk);
             exclusiveHeld = got == VK_SUCCESS;
             if (exclusiveHeld.load()) {
+                exclusiveRefused = 0;
                 fprintf(stderr, "plume: full screen exclusive: yes, on a later try\n");
             } else if (exclusiveRetry % 1800 == 0) {
                 fprintf(stderr, "plume: full screen exclusive: still no (0x%X)\n", got);
@@ -2513,6 +2516,22 @@ namespace plume {
             firstPresentId = currentPresentId.load() + 1;  // (this one never reaches the screen)
             return false;
         }
+
+#   if defined(_WIN64)
+        // Made without the display after refusals: asked for again once the
+        // window has been away from the front and is back (the caller makes
+        // the swapchain again on a false, as after a failed present).
+        if (exclusiveFallback.load() && (exclusiveMode.load() == 1)) {
+            const std::scoped_lock lock(vkMutex);
+            if (GetForegroundWindow() != HWND(renderWindow)) {
+                exclusiveLostFront = true;
+            } else if (exclusiveLostFront) {
+                exclusiveLostFront = false;
+                exclusiveAskAgain = true;
+                return false;
+            }
+        }
+#   endif
 
         return true;
     }
@@ -2883,7 +2902,16 @@ namespace plume {
 #   if defined(_WIN64)
         VkSurfaceFullScreenExclusiveInfoEXT exclusiveInfo = {};
         VkSurfaceFullScreenExclusiveWin32InfoEXT exclusiveWin32 = {};
-        const int exclusive = g_fullScreenExclusive ? exclusiveMode.load() : 0;
+        int exclusive = g_fullScreenExclusive ? exclusiveMode.load() : 0;
+        if ((exclusive == 1) && exclusiveFallback.load()) {
+            if (exclusiveAskAgain || (width != exclusiveFallbackWidth) || (height != exclusiveFallbackHeight)) {
+                exclusiveFallback = false;
+                exclusiveRefused = 0;
+                exclusiveAskAgain = false;
+            } else {
+                exclusive = 3;  // (composed, as Borderless)
+            }
+        }
         // The display let go by the old swapchain before the new one takes it
         // (or isn't to have it).
         if (exclusiveHeld.load() && (vk != VK_NULL_HANDLE)) {
@@ -2932,11 +2960,7 @@ namespace plume {
         createInfo.pNext = nullptr;  // (exclusiveInfo is gone after this call)
         exclusiveHeld = false;
         exclusiveRetry = 0;
-        if ((exclusive == 1) && (res == VK_SUCCESS)) {
-            VkResult got = vkAcquireFullScreenExclusiveModeEXT(commandQueue->device->vk, vk);
-            exclusiveHeld = got == VK_SUCCESS;
-            fprintf(stderr, "plume: full screen exclusive: %s (0x%X)\n", got == VK_SUCCESS ? "yes" : "no", got);
-        }
+        createdExclusive = (res == VK_SUCCESS) ? exclusive : 0;
 #   endif
         firstPresentId = currentPresentId.load() + 1;  // the earlier ones went to the old one
         if (res != VK_SUCCESS) {
@@ -3004,6 +3028,37 @@ namespace plume {
         if (createInfo.oldSwapchain != VK_NULL_HANDLE) {
             vkDestroySwapchainKHR(commandQueue->device->vk, createInfo.oldSwapchain, nullptr);
         }
+#   if defined(_WIN64)
+        // The display taken once the old swapchain is gone: NVIDIA refuses it
+        // (VK_ERROR_INITIALIZATION_FAILED) while the old one still exists, even
+        // released (#206).
+        if (exclusive == 1) {
+            VkResult got = vkAcquireFullScreenExclusiveModeEXT(commandQueue->device->vk, vk);
+            exclusiveHeld = got == VK_SUCCESS;
+            // (a refusal counted only with the window in front: in the
+            // background, after an Alt+Tab, the driver refuses it rightly)
+            if ((got == VK_SUCCESS) || (GetForegroundWindow() != HWND(renderWindow))) {
+                exclusiveRefused = 0;
+            } else {
+                const uint64_t now = GetTickCount64();
+                if (exclusiveRefused.load() == 0) {
+                    exclusiveRefusedSince = now;
+                }
+                exclusiveRefused = exclusiveRefused.load() + 1;
+                // (not at the first refusals: a display changing mode or a
+                // window just back in front is refused for a moment too)
+                if ((exclusiveRefused.load() >= 4) && (now - exclusiveRefusedSince >= 500)) {
+                    exclusiveFallback = true;
+                    exclusiveFallbackWidth = width;
+                    exclusiveFallbackHeight = height;
+                    exclusiveLostFront = false;
+                    fprintf(stderr, "plume: full screen exclusive: refused %d times in %u ms, made without it for now\n",
+                            exclusiveRefused.load(), unsigned(now - exclusiveRefusedSince));
+                }
+            }
+            fprintf(stderr, "plume: full screen exclusive: %s (0x%X)\n", got == VK_SUCCESS ? "yes" : "no", got);
+        }
+#   endif
 
         uint32_t retrievedImageCount = 0;
         vkGetSwapchainImagesKHR(commandQueue->device->vk, vk, &retrievedImageCount, nullptr);
@@ -3089,7 +3144,10 @@ namespace plume {
     }
 
     void VulkanSwapChain::setFullScreenExclusive(int mode) {
-        exclusiveMode = mode;
+        if (exclusiveMode.exchange(mode) != mode) {
+            exclusiveRefused = 0;
+            exclusiveFallback = false;
+        }
     }
 
     bool VulkanSwapChain::isFullScreenExclusive() const {
@@ -3206,6 +3264,10 @@ namespace plume {
 
     void VulkanSwapChain::releaseSwapChain() {
         const std::scoped_lock lock(vkMutex);
+#   if defined(_WIN64)
+        exclusiveHeld = false;  // (let go with the swapchain)
+        createdExclusive = 0;
+#   endif
         if (vk != VK_NULL_HANDLE) {
             vkDestroySwapchainKHR(commandQueue->device->vk, vk, nullptr);
             vk = VK_NULL_HANDLE;

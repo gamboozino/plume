@@ -229,6 +229,19 @@ namespace plume {
         std::atomic<int> exclusiveMode{0};  // (VK_EXT_full_screen_exclusive: setFullScreenExclusive; read by present)
         std::atomic<bool> exclusiveHeld{false};
         uint32_t exclusiveRetry = 0;
+        // The display refused (NVIDIA after a swapchain made again while it
+        // held it: every present then lost, a black screen, #206): swapchains
+        // in a row refused it with the window in front, and since when. Refused
+        // for half a second and four swapchains, the next ones are made
+        // without it (exclusiveFallback), until the mode changes, the window's
+        // size does, or the window comes back to the front: then it is asked
+        // for again.
+        std::atomic<int> exclusiveRefused{0};
+        uint64_t exclusiveRefusedSince = 0;
+        std::atomic<bool> exclusiveFallback{false};
+        uint32_t exclusiveFallbackWidth = 0, exclusiveFallbackHeight = 0;
+        bool exclusiveLostFront = false, exclusiveAskAgain = false;
+        int createdExclusive = 0;  // (the mode the current swapchain was made with)
         std::atomic<bool> acquireShortWaits{false};  // (setAcquireInShortWaits)
         VulkanCommandQueue *commandQueue = nullptr;
         VkSurfaceKHR surface = VK_NULL_HANDLE;
